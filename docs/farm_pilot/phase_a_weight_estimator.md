@@ -1,22 +1,55 @@
-# Phase A weight estimator - integration handoff
+# Farm Pilot - Phase A Weight Estimator
 
-## What to use
+## Objective
 
-- Estimator code: `scripts/farm_pilot/phase_a_weight_estimator.py`.
-- Fitted parameters: `phase_a_weight_estimator.npz`, shared privately in OneDrive under `PIIA2/INTEGRACION`. Put it in `data/03_final/farm_pilot_phase_a/integration_exports/` to use the paths below.
-- Detector: use the YOLO checkpoint and native-scale crop code from Iago's integration run. Ask Iago for the exact checkpoint, code revision, and inference settings if these are not already listed in the handoff.
-- Environment: use the `poultry_cv` environment. Inference uses PyTorch, torchvision, OpenCV, NumPy, and Pillow. The estimator loads the pretrained ResNet-50 weights through torchvision; they may need to download on the first run.
+Estimate the weight of an individual bird from a native-scale RGB crop. Phase A uses images of birds recorded individually at Aviporto, with scale measurements as the weight reference.
 
-The paired Phase A notebook, `notebooks/farm_pilot/integration/01_manual_vs_yolo_crops.ipynb`, is the reference for how to load the estimator. It reproduced all 15 original manual predictions. On 42 paired frames, manual and YOLO crops yielded MAEs of 299.7 g and 301.2 g, respectively.
+## Dataset and experimental protocol
 
-## Quick check
+The dataset contains 293 crops from 100 birds. All crops of a bird were assigned to the same split, so images of a test bird were not used for training or validation.
 
-Run from the root of the repository, using an available Phase A manual crop. This tests that the model loads and returns an estimate; a single crop is not expected to match the reference prediction aggregated over several crops.
+| Split | Birds | Crops |
+|---|---:|---:|
+| Training | 70 | 208 |
+| Validation | 15 | 43 |
+| Test | 15 | 42 |
+
+## Final estimator configuration
+
+- Input: clean, native-scale RGB crops of 800 × 800 pixels, without overlays.
+- Image features: a frozen ResNet-50 pretrained on ImageNet.
+- Shape features: silhouette area and the lengths of the major and minor axes of an equivalent ellipse.
+- Regression: a ridge head fitted on the farm data, combining the image and shape features.
+- Output: one weight estimate in grams per bird. When several crops are available for the same bird, the estimator aggregates their features before prediction.
+
+## Final test results
+
+The comparison used the same 15 test birds. The first two rows isolate the effect of adding silhouette features to the ImageNet model. The last two rows compare manual and YOLO crops using the same fitted estimator on 42 paired frames.
+
+| Estimator | Crops | MAE | MER |
+|---|---|---:|---:|
+| ResNet-50 only | Manual | 383.7 g | 19.3% |
+| ResNet-50 + silhouette features | Manual | 299.7 g | 12.6% |
+| ResNet-50 + silhouette features | YOLO | 301.2 g | 13.1% |
+
+MAE is mean absolute error; MER is mean relative error. The paired evaluation reproduced all 15 original manual-crop predictions.
+
+## Reproduction
+
+- Weight estimation experiments: [02_resnet50_transfer.ipynb](../../notebooks/farm_pilot/weight_estimation/02_resnet50_transfer.ipynb) and [03_shape_and_weight.ipynb](../../notebooks/farm_pilot/weight_estimation/03_shape_and_weight.ipynb).
+- Paired evaluation: [01_manual_vs_yolo_crops.ipynb](../../notebooks/farm_pilot/integration/01_manual_vs_yolo_crops.ipynb).
+- Reusable inference code: [phase_a_weight_estimator.py](../../scripts/farm_pilot/phase_a_weight_estimator.py).
+
+Use the team's `poultry_cv` environment or an environment with PyTorch, torchvision, OpenCV, NumPy, and Pillow. The estimator loads the pretrained ResNet-50 weights through torchvision, which may download them on the first run.
+
+With access to the private inputs, place the fitted parameters in `data/03_final/farm_pilot_phase_a/integration_exports/phase_a_weight_estimator.npz` and the example crop in `data/03_final/farm_pilot_phase_a/recortes/P086_01.png`. Run from the repository root:
 
 ```bash
 PYTHONPATH=scripts/farm_pilot python - <<'PY'
 from pathlib import Path
+
 from PIL import Image
+
 from phase_a_weight_estimator import PhaseAWeightEstimator
 
 phase_a = Path("data/03_final/farm_pilot_phase_a")
@@ -29,10 +62,22 @@ print(result["P086"])
 PY
 ```
 
-## Integrating the detector and estimator
+This checks that the fitted estimator loads and accepts one crop. A result from one crop need not match the reference prediction aggregated over several crops.
 
-1. Run YOLO on the full frame. Crop around each detection at the **original pixel scale** into the same **800 × 800** window used in Phase A. Do not resize a detection box to fill the window. Pass the clean crop without overlays to the estimator.
-2. Use a unique ID per detection for single-frame inference. Reuse an ID across crops only when those crops belong to the same bird. Pass `(id, PIL image)` pairs to `predict_by_animal` and retain the frame ID, detection ID, YOLO box, and crop coordinates with each result. `weight_g` is in grams; `None` means the estimator found no usable silhouette for that ID. The result also includes crop, valid-mask, and border-mask counts.
-3. Check crowded scenes visually. The Phase A mask heuristic selects a bright connected component; it does not use the YOLO box to isolate the target and can include a neighboring bird. Start with a few frames and inspect the crop and silhouette for each prediction before processing more scenes. Keep ambiguous and clipped cases visible in the results.
+## Detector integration
 
-The multi-bird scenes do not have measured individual weights. Report detection and estimation coverage and show representative successes and failures; do not report a weight MAE or treat the Phase A MAE as evidence of multi-bird accuracy.
+1. Run the [Phase B detector](phase_b_detector.md) on the full frame. Crop around each detection at the original pixel scale so the estimator receives the same 800 × 800 input format used in Phase A.
+2. Pass `(id, PIL image)` pairs to `predict_by_animal`. Use a unique ID per detection for single-frame inference. Reuse an ID across crops only when they belong to the same bird.
+3. Retain the frame ID, detection ID, YOLO box, and crop coordinates with each result. The estimator returns `weight_g` (or `None` if no usable silhouette was found) and counts of crops, valid masks, and masks touching the crop border.
+
+See [End-to-End Multi-Bird Integration](end_to_end_multi_bird.md) for the adapter and its abstention rules.
+
+## Limitations
+
+- The weight results are based on 15 individually recorded test birds. They do not establish weight accuracy in scenes with several birds.
+- The silhouette heuristic selects a bright connected component without using the YOLO box. In crowded scenes, the selected mask can belong to a neighboring bird or cover more than one bird.
+- The multi-bird Phase B footage has no individual reference weights. The integrated run reports coverage and abstention for those scenes.
+
+## Data access
+
+The fitted Phase A parameters and the inputs needed to reproduce the farm evaluation are shared privately by the project team. The repository provides the code and experimental notebooks.
